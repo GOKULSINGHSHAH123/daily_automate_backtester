@@ -10,9 +10,10 @@ timeframes: ["5m"]
 
 
 instruments:
-  index_options_filled:
-    - 'BANKNIFTY'
-  
+  index_options:
+    - 'SENSEX'
+    - 'NIFTY 50'
+
   stocks: []
   index: []
   stock_options: []

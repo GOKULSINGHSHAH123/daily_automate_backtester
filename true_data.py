@@ -24,8 +24,9 @@ import time
 import logging
 import configparser
 from datetime import datetime, timedelta
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Third-party
@@ -129,7 +130,13 @@ def data_splitter_year_wise(df: pd.DataFrame) -> dict:
 
 def db_connector(db_uri: str, db_name: str, col_name: str):
     """Quick helper – returns a single MongoDB collection."""
-    return MongoClient(db_uri)[db_name][str(col_name)]
+    collection = MongoClient(db_uri)[db_name][str(col_name)]
+    collection.create_index(
+        [("sym", 1), ("ti", 1)],
+        unique=True,
+        background=True,
+    )
+    return collection
 
 
 def data_transfer_client_to_client(
@@ -252,13 +259,13 @@ class TrueDataClient:
         Fetch full historical OHLCV data, splitting into 30-day chunks when needed.
         Returns a clean DataFrame with renamed columns ready for MongoDB insertion.
         """
-        print(f"--- Fetching: {symbol}  [{timeInterval}] ---")
         self._ensure_token()
 
         delta = endDate - startDate
 
         if delta <= timedelta(days=31):
             df = self.fetch_chunk(symbol, startDate, endDate, timeInterval, token)
+            time.sleep(1)
         else:
             dfs = []
             chunks = list(self.split_date_range(startDate, endDate, 30))
@@ -300,8 +307,6 @@ class TrueDataClient:
 
     # ── Symbol generators ─────────────────────────────────────────────────────
 
-
-
     def generate_all_index_option_symbols(
         self, index_symbols: dict,
         start_date, end_date, interval, token,
@@ -311,8 +316,8 @@ class TrueDataClient:
         index_options, index_futures, prev_expiry_syms = [], [], []
 
         # Wrap the loop with tqdm
-        for sym, details in tqdm(index_symbols.items(), 
-                                desc="Processing Index Symbols", 
+        for sym, details in tqdm(index_symbols.items(),
+                                desc="Processing Index Symbols",
                                 total=len(index_symbols)):
 
             df = self.fetchTrueDataHistData(sym, sym, start_date, end_date, interval, token)
@@ -339,27 +344,53 @@ class TrueDataClient:
     def generate_all_stock_option_symbols(
         self, stock_symbols_df: pd.DataFrame,
         start_date, end_date, interval, token,
-        option_gen,                          # OptionSymbolGenerator instance
+        option_gen,
+        max_workers=7,   # adjust based on API limits
     ):
-        """Generate option symbols for every stock in *stock_symbols_df*."""
-        print("---- Generating all STOCK option symbols ----")
+        """Generate option symbols for every stock using multithreading."""
+
+        print("---- Generating all STOCK option symbols (Multithreaded) ----")
         all_symbols = []
 
-        from tqdm import tqdm
-
-        for _, row in tqdm(stock_symbols_df.iterrows(), total=len(stock_symbols_df), desc="Stock Options"):
+        def process_stock(row):
             stock_name = row["symbol"]
-            option_gen.save_option_expiry(stock_name)
-            stock_df = self.fetchTrueDataHistData(
-                stock_name, stock_name, start_date, end_date, interval, token
-            )
-            if stock_df is None or stock_df.empty:
-                self.logger.warning(f"No historical data for Stock {stock_name}")
-                continue
 
-            syms = option_gen.generate_stock_option_symbols(stock_name, row, stock_df)
-            all_symbols.extend(syms)
-            self.logger.info(f"Generated {len(syms)} stock option symbols for {stock_name}")
+            try:
+                option_gen.save_option_expiry(stock_name)
+
+                stock_df = self.fetchTrueDataHistData(
+                    stock_name, stock_name, start_date, end_date, interval, token
+                )
+
+                if stock_df is None or stock_df.empty:
+                    self.logger.warning(f"No historical data for Stock {stock_name}")
+                    return []
+
+                syms = option_gen.generate_stock_option_symbols(
+                    stock_name, row, stock_df
+                )
+
+                self.logger.info(
+                    f"Generated {len(syms)} stock option symbols for {stock_name}"
+                )
+
+                return syms
+
+            except Exception as e:
+                self.logger.error(f"Error processing {stock_name}: {e}")
+                return []
+
+        # Thread pool
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+
+            futures = [
+                executor.submit(process_stock, row)
+                for _, row in stock_symbols_df.iterrows()
+            ]
+
+            for future in tqdm(as_completed(futures), total=len(futures), desc="Stock Options"):
+                result = future.result()
+                all_symbols.extend(result)
 
         print("ALL Stock OPTION SYMBOLS GENERATED")
         return all_symbols
@@ -694,12 +725,12 @@ class DatabaseManager:
     """Persists OHLCV data to MongoDB (year-partitioned collections)."""
 
     INST_DB_MAP = {
-        "s":  "only_stocks_db_inter",
-        "so": "stock_options_db_inter",
-        "sf": "stock_futs_db_inter",
-        "io": "index_options_inter_db",
-        "if": "index_futures_db",
-        "i":  "only_idx_db_inter",
+        "s":  "gokul_stocks_db",
+        "so": "gokul_stock_options_db",
+        "sf": "gokul_stock_futures_db",
+        "io": "gokul_index_options_db",
+        "if": "gokul_index_futures_db",
+        "i":  "gokul_index_db",
     }
 
     INDEX_SYMS = [
@@ -738,13 +769,14 @@ class DatabaseManager:
         self,
         is_stock=False, is_index_option=False,
         is_stock_option=False, is_future=False,
-        symbol=None,
+        is_index=False, symbol=None,
     ) -> str:
         if is_future:
             return "if" if symbol and any(symbol.startswith(i) for i in self.INDEX_SYMS) else "sf"
         if is_index_option:  return "io"
         if is_stock_option:  return "so"
         if is_stock:         return "s"
+        if is_index:         return "i"   # ← index spot
         return "i"
 
     def get_exchange(self, symbol: str) -> str:
@@ -756,33 +788,34 @@ class DatabaseManager:
         self, df: pd.DataFrame, interval: str,
         is_stock=False, is_index_option=False,
         is_stock_option=False, is_future=False,
+        is_index=False,
         saveCsv=False, saveDir=None,
     ):
         """Insert/replace data in the correct year-partitioned MongoDB collection."""
         try:
-            symbol = df["sym"].iloc[0]
-            inst   = self.get_inst_flag(
+            symbol  = df["sym"].iloc[0]
+            inst    = self.get_inst_flag(
                 is_stock=is_stock, is_index_option=is_index_option,
                 is_stock_option=is_stock_option, is_future=is_future,
-                symbol=symbol,
+                is_index=is_index, symbol=symbol,
             )
             db_name = self.INST_DB_MAP.get(inst)
             if not db_name:
                 raise ValueError(f"Unknown instrument type '{inst}' for {symbol}")
 
-            df["exg"]  = self.get_exchange(symbol)
-            df["inst"] = inst
+            df = df.assign(exg=self.get_exchange(symbol), inst=inst)
 
             for year, year_df in data_splitter_year_wise(df).items():
-                del_time   = int(year_df["ti"].iloc[0])
                 collection = self.client[db_name][str(year)]
-                collection.delete_many({
-                    "$and": [{"ti": {"$gte": del_time}}, {"sym": symbol}]
-                })
-                collection.insert_many(year_df.to_dict("records"))
-                self.logger.info(
-                    f"Saved {symbol} → {db_name}/{year} | interval={interval}"
-                )
+                records    = year_df.to_dict("records")
+                ti_values  = [r["ti"] for r in records]
+
+                # 2 round-trips instead of N upserts — much faster with index on (sym, ti)
+                collection.delete_many({"sym": symbol, "ti": {"$in": ti_values}})
+                collection.insert_many(records, ordered=False)
+
+                self.logger.info(f"Saved {symbol} → {db_name}/{year} | interval={interval}")
+
                 if saveCsv and saveDir:
                     year_df.to_csv(f"{saveDir}{symbol}_{interval}.csv", index=False)
 
@@ -792,8 +825,9 @@ class DatabaseManager:
 
     def downloadAndSaveData(
         self, symbol, symbolForDf, startDate, endDate, timeInterval, token,
-        stock=True, saveCsv=True, saveDir=None,
+        stock=False, saveCsv=True, saveDir=None,
         is_index_option=False, is_stock_option=False, is_future=False,
+        is_index=False,
     ):
         """Download from TrueData and immediately persist to MongoDB."""
         try:
@@ -819,6 +853,7 @@ class DatabaseManager:
                 is_index_option=is_index_option,
                 is_stock_option=is_stock_option,
                 is_future=is_future,
+                is_index=is_index,
             )
 
         except Exception as e:
@@ -901,7 +936,6 @@ def main(config_path: str = "config.ini"):
         logger.info(f"Stocks:       {stocks_list}")
         logger.info(f"FnO Stocks:   {fno_stocks_df['symbol'].tolist()}")
 
-
         # ── Shared helpers ────────────────────────────────────────────────────
         option_gen = OptionSymbolGenerator(logger=logger, db_conn=conn)
 
@@ -921,33 +955,44 @@ def main(config_path: str = "config.ini"):
         )
         logger.info(f"Index futures: {index_futures}")
 
+        stock_options = truedata_client.generate_all_stock_option_symbols(
+            fno_stocks_df, start_dt, end_dt,
+            intervals_all[-1], token, option_gen,
+        )
 
-
-        # stock_options = truedata_client.generate_all_stock_option_symbols(
-        #     fno_stocks_df, start_dt, end_dt,
-        #     intervals_all[-1], token, option_gen,
-        # )
-
-        
-
-        # stock_futures = [
-        #     {"req": truedata_client.generate_fut_symbol(s), "save": truedata_client.generate_fut_symbol(s)}
-        #     for s in fno_stocks_df["symbol"].tolist()
-        # ]
+        stock_futures = [
+            {"req": truedata_client.generate_fut_symbol(s), "save": truedata_client.generate_fut_symbol(s)}
+            for s in fno_stocks_df["symbol"].tolist()
+        ]
 
         # ── Threaded downloads ────────────────────────────────────────────────
-        max_threads = int(config.get("inputParams", "maxThreads"))
 
-        from tqdm import tqdm
-        from concurrent.futures import as_completed
-
-        with ThreadPoolExecutor(max_workers=20) as executor:
+        with ThreadPoolExecutor(max_workers=7) as executor:
             tasks = []
 
-            print(len(index_options))
-            for sym in index_options:
+            start_time = time.time()
 
-                
+            # ── [1] INDEX SPOT DATA  ← NEW ────────────────────────────────────
+            # Downloads each index (NIFTY, BANKNIFTY, etc.) as a spot instrument
+            # and stores it in gokul_only_idx_db_inter / {year} collections.
+            for interval in intervals_all:
+                for sym_name in index_sym_dict.keys():
+
+
+                    base_sym = sym_name
+
+                    tasks.append(executor.submit(
+                        db_manager.downloadAndSaveData,
+                        base_sym, base_sym,
+                        start_dt, end_dt, interval, token,
+                        stock=False, saveCsv=True, saveDir=file_dir["indexData"],
+                        is_index=True,           # routes to inst="i" → gokul_only_idx_db_inter
+                    ))
+            logger.info(f"Queued index spot downloads for {list(index_sym_dict.keys())}")
+
+
+            # ── [2] INDEX OPTIONS ─────────────────────────────────────────────
+            for sym in index_options:
                 tasks.append(executor.submit(
                     db_manager.downloadAndSaveData,
                     sym["req"].upper(), sym["save"].upper(),
@@ -955,8 +1000,9 @@ def main(config_path: str = "config.ini"):
                     stock=False, saveCsv=False, saveDir=file_dir["indexFnoData"],
                     is_index_option=True,
                 ))
+            print('finished queuing index options', time.time() - start_time)
 
-            # Previous-expiry options
+            # ── [3] PREVIOUS-EXPIRY OPTIONS ───────────────────────────────────
             for sym in prev_expiry_syms:
                 tasks.append(executor.submit(
                     db_manager.downloadAndSaveData,
@@ -966,7 +1012,7 @@ def main(config_path: str = "config.ini"):
                     is_index_option=True,
                 ))
 
-            # Index futures
+            # ── [4] INDEX FUTURES ─────────────────────────────────────────────
             for interval in intervals_opt:
                 for fut in index_futures:
                     tasks.append(executor.submit(
@@ -977,7 +1023,7 @@ def main(config_path: str = "config.ini"):
                         is_future=True,
                     ))
 
-            # Stock spot data
+            # ── [5] STOCK SPOT DATA ───────────────────────────────────────────
             for interval in intervals_all:
                 for stock in stocks_list:
                     tasks.append(executor.submit(
@@ -987,7 +1033,7 @@ def main(config_path: str = "config.ini"):
                         stock=True, saveCsv=True, saveDir=file_dir["stockData"],
                     ))
 
-            # Stock options
+            # ── [6] STOCK OPTIONS ─────────────────────────────────────────────
             for interval in intervals_opt:
                 for opt in stock_options:
                     tasks.append(executor.submit(
@@ -998,7 +1044,7 @@ def main(config_path: str = "config.ini"):
                         saveDir=file_dir["stockFnoData"],
                     ))
 
-            # Stock futures
+            # ── [7] STOCK FUTURES ─────────────────────────────────────────────
             for interval in intervals_opt:
                 for fut in stock_futures:
                     tasks.append(executor.submit(

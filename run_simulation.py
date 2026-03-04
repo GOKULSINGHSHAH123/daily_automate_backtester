@@ -10,7 +10,7 @@ Usage:
 import argparse
 import yaml
 import traceback
-
+from datetime import datetime
 from system.config_loader import load_simulation_config
 from system.main import run_simulation
 from system.artifact_manager import ArtifactManager
@@ -57,6 +57,8 @@ def main():
         logger.info("[-] Loading Configuration...")
         data_configuration, strategy_instances, provider_class, portfolio_class = load_simulation_config(args.config)
         
+
+
         # Snapshot input configs now that we've verified they load
         strategy_config_paths = raw_config.get("strategy_configs", [])
         artifact_manager.snapshot_inputs(strategy_config_paths)

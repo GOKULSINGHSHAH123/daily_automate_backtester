@@ -14,3 +14,6 @@ nifty_renko*
 lotSizes_map.json
 data
 dataDownloader
+logs
+log
+.prof

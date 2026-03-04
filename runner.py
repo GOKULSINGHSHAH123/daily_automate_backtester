@@ -6,7 +6,7 @@ def run_pipeline():
     try:
         # Run migration first to ensure any necessary data transformations are done
 
-        # run_true_data_main()
+        run_true_data_main()
 
 
         run_migration_main()

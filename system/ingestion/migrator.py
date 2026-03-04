@@ -277,11 +277,11 @@ class MongoDBDataMigrator:
                 for inst in instruments_list:
                     all_instruments_flat.append((db_name, inst, is_option))
 
-        collect_instruments('index_options_filled', "options")
-        collect_instruments('stock_options', "options")
-        collect_instruments('index', "stock") 
-        collect_instruments('stocks', "stock")
-        collect_instruments('stock_futures',"future")
+        collect_instruments('gokul_index_options', "options")
+        collect_instruments('gokul_stock_options', "options")
+        collect_instruments('gokul_index', "stock") 
+        collect_instruments('gokul_stocks', "stock")
+        collect_instruments('gokul_stock_futures',"future")
             
         if not all_instruments_flat:
             raise ValueError("No instruments configured in migration_config.yml")
@@ -653,7 +653,10 @@ class MongoDBDataMigrator:
 
         # 1. Fetch Spot Data for Enrichment via API (Sequential - prerequisite)
         spot_sym_regex = f"^{self.SYMBOL_MAPPING.get(instrument, instrument)}"
+
+
         spot_query = {"sym": {"$regex": spot_sym_regex}, "ti": ti_query}
+   
 
         logger.info("   Fetching spot docs for enrichment via API...")
         spot_docs = []
@@ -662,6 +665,7 @@ class MongoDBDataMigrator:
         try:
             # First check if collection exists
             try:
+    
                 count = self.api_client.count(spot_source_db_name, str(year), spot_query) # type: ignore
                 logger.info(f"   Found {count} spot documents to fetch")
             except Exception as count_error:
@@ -848,6 +852,7 @@ class MongoDBDataMigrator:
                     
                     spot_db_name = None
                     if type == "options":
+
                         spot_db_name = self.underlying_options_mapping.get(db_name)
                         if not spot_db_name:
                             logger.warning(f"No underlying DB mapping found for '{db_name}' in underlying_options_mapping config. Skipping spot enrichment.")

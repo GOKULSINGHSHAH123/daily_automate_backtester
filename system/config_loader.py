@@ -2,6 +2,7 @@ import yaml
 import importlib
 import os
 import logging
+from datetime import datetime
 from dotenv import load_dotenv # type: ignore
 from typing import Any, Dict, List, Tuple
 from system.data_provider import BaseDataProvider
@@ -33,6 +34,10 @@ def load_simulation_config(master_config_path: str) -> Tuple[Dict[str, Any], Lis
     logger.info(f"Loading master configuration from: {master_config_path}")
     master_config = _load_yaml(master_config_path)
     config_dir = os.path.dirname(os.path.abspath(master_config_path))
+
+    today_str = datetime.now().strftime("%d-%m-%Y")
+    master_config['starting_ti_year'] = today_str
+    master_config['ending_ti_year'] = today_str
 
     # 1. Prepare Data Configuration (Sourced directly from Master Config)
     # We create a clean dict for the DataProvider to avoid passing unnecessary system keys

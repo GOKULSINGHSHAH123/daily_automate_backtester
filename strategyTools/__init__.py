@@ -4,7 +4,7 @@ from pymongo import MongoClient
 import logging
 from configparser import ConfigParser
 
-configfile = '/root/baseBacktester/backtester/RMS-git/config.ini'
+configfile = '/root/baseBacktester/RMS-git/config.ini'
 config = ConfigParser()
 config.read(configfile)
 
